@@ -1,5 +1,10 @@
 package dev.perapp.adblock
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -33,12 +38,17 @@ data class AppItem(val pkg: String, val label: String)
 class MainActivity : ComponentActivity() {
     private val vpnPermission =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            if (it.resultCode == RESULT_OK) startService(Intent(this, AdVpnService::class.java))
+            if (it.resultCode == RESULT_OK) ContextCompat.startForegroundService(this, Intent(this, AdVpnService::class.java))
         }
+    private val notifPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         setContent { AppTheme { Screen(::toggle) } }
     }
 
@@ -48,7 +58,7 @@ class MainActivity : ComponentActivity() {
         } else {
             val i = VpnService.prepare(this)
             if (i != null) vpnPermission.launch(i)
-            else startService(Intent(this, AdVpnService::class.java))
+            else ContextCompat.startForegroundService(this, Intent(this, AdVpnService::class.java))
         }
     }
 }
@@ -116,6 +126,10 @@ fun Screen(onToggle: () -> Unit) {
                 Text("Démarrer au lancement du téléphone", Modifier.weight(1f))
                 Switch(checked = auto, onCheckedChange = { auto = it; Prefs.setAutoStart(ctx, it) })
             }
+            TextButton(onClick = {
+                ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${ctx.packageName}")))
+            }) { Text("Autoriser en arrière-plan (batterie)") }
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
                 label = { Text("Rechercher une app") }, singleLine = true,
@@ -127,7 +141,7 @@ fun Screen(onToggle: () -> Unit) {
                     AppRow(app, app.pkg in selected) { on ->
                         selected = if (on) selected + app.pkg else selected - app.pkg
                         Prefs.save(ctx, selected)
-                        if (running) ctx.startService(Intent(ctx, AdVpnService::class.java))
+                        if (running) ContextCompat.startForegroundService(ctx, Intent(ctx, AdVpnService::class.java))
                     }
                 }
             }

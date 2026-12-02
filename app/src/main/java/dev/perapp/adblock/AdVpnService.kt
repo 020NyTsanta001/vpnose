@@ -1,5 +1,14 @@
 package dev.perapp.adblock
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.system.OsConstants
+import androidx.core.app.ServiceCompat
+import java.util.concurrent.ConcurrentHashMap
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -33,14 +42,29 @@ class AdVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private var worker: Thread? = null
-    private val pool = Executors.newFixedThreadPool(8)
+    private val pool = Executors.newCachedThreadPool()
+    private val cache = ConcurrentHashMap<String, Pair<ByteArray, Long>>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        goForeground()
         if (intent?.action == ACTION_STOP) {
             stopVpn(); return START_NOT_STICKY
         }
         startVpn()
         return START_STICKY
+    }
+
+    /** Service au premier plan : Android ne le met plus en veille quand l'app est fermée. */
+    private fun goForeground() {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("vpn", "Protection DNS", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "vpn")
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("AdGuard par app actif")
+            .setOngoing(true).setContentIntent(open).build()
+        ServiceCompat.startForeground(this, 1, n,
+            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED else 0)
     }
 
     private fun startVpn() {
@@ -49,6 +73,8 @@ class AdVpnService : VpnService() {
             .addAddress("10.111.222.1", 32)
             .addDnsServer(VIRTUAL_DNS)
             .addRoute(VIRTUAL_DNS, 32)
+            .allowFamily(OsConstants.AF_INET)
+            .allowFamily(OsConstants.AF_INET6) // sinon l'IPv6 de l'app est bloqué (lenteurs)
         var n = 0
         for (p in Prefs.load(this)) {
             try { b.addAllowedApplication(p); n++ } catch (_: PackageManager.NameNotFoundException) {}
@@ -83,20 +109,39 @@ class AdVpnService : VpnService() {
         val dst = p.copyOfRange(16, 20)
         val srcPort = u16(p, ihl)
         val query = p.copyOfRange(ihl + 8, p.size)
+        if (query.size < 12) return
         pool.execute {
+            try {
+                val key = String(query, 2, query.size - 2, Charsets.ISO_8859_1)
+                val hit = cache[key]
+                val resp = if (hit != null && hit.second > System.currentTimeMillis()) {
+                    hit.first.copyOf().also { it[0] = query[0]; it[1] = query[1] }
+                } else forward(query)?.also {
+                    if (it.size > 12 && (it[3].toInt() and 0x0f) == 0) {
+                        if (cache.size > 500) cache.clear()
+                        cache[key] = it to System.currentTimeMillis() + 60_000
+                    }
+                }
+                if (resp != null) synchronized(out) { out.write(build(dst, src, srcPort, resp)) }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun forward(q: ByteArray): ByteArray? {
+        repeat(2) {
             try {
                 DatagramSocket().use { s ->
                     protect(s)
-                    s.soTimeout = 4000
-                    s.send(DatagramPacket(query, query.size, InetAddress.getByName(UPSTREAM), 53))
+                    s.soTimeout = 2000
+                    s.send(DatagramPacket(q, q.size, InetAddress.getByName(UPSTREAM), 53))
                     val rb = ByteArray(4096)
                     val rp = DatagramPacket(rb, rb.size)
                     s.receive(rp)
-                    val pkt = build(dst, src, srcPort, rb.copyOf(rp.length))
-                    synchronized(out) { out.write(pkt) }
+                    return rb.copyOf(rp.length)
                 }
             } catch (_: Exception) {}
         }
+        return null
     }
 
     /** Paquet IPv4/UDP de réponse : src = faux DNS, dst = l'app. */
@@ -128,6 +173,7 @@ class AdVpnService : VpnService() {
     private fun stopVpn() {
         closeTunnel()
         running.value = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
